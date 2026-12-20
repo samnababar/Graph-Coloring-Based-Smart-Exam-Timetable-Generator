@@ -1,13 +1,13 @@
 import csv
 import io
-import json
 import math
 from datetime import datetime, timedelta
 
 from flask import Flask, flash, redirect, render_template, request, send_file, url_for
 
+from algorithm.analysis import build_mathematical_analysis, validate_timetable
 from algorithm.coloring import greedy_graph_coloring
-from algorithm.graph import build_conflict_graph, get_conflict_pairs
+from algorithm.graph import build_conflict_graph
 from database.db import (
     add_enrollment,
     add_student,
@@ -16,7 +16,6 @@ from database.db import (
     delete_student,
     delete_subject,
     ensure_default_settings,
-    fetch_conflicts,
     fetch_enrollments,
     fetch_students,
     fetch_subjects,
@@ -29,13 +28,13 @@ from database.db import (
     update_subject,
 )
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder="public/static", static_url_path="/static")
 app.secret_key = "smart-exam-timetable-generator-secret-key"
 
 
-def get_slot_names():
+def get_slot_names(required_count=0):
     settings = get_settings()
-    slot_count = int(settings.get("slot_count", "6"))
+    slot_count = max(int(settings.get("slot_count", "6")), required_count)
     slot_prefix = settings.get("slot_prefix", "Exam Slot")
     start_time = settings.get("slot_start_time", "09:00")
     duration_minutes = int(settings.get("slot_duration_minutes", "120"))
@@ -57,35 +56,38 @@ def get_slot_names():
     return slots
 
 
-def build_subject_lookup():
-    return {subject["id"]: subject for subject in fetch_subjects()}
-
-
-def build_conflict_map(subjects):
-    subject_ids = [subject["id"] for subject in subjects]
-    enrollments = []
-    conn = get_connection()
-    rows = conn.execute("SELECT student_id, subject_id FROM enrollments").fetchall()
-    conn.close()
-    for row in rows:
-        enrollments.append({"student_id": row["student_id"], "subject_id": row["subject_id"]})
+def build_conflict_map(subjects, enrollments=None):
+    if enrollments is None:
+        conn = get_connection()
+        rows = conn.execute("SELECT student_id, subject_id FROM enrollments").fetchall()
+        conn.close()
+        enrollments = [
+            {"student_id": row["student_id"], "subject_id": row["subject_id"]}
+            for row in rows
+        ]
     adjacency = build_conflict_graph(subjects, enrollments)
-    ordered = sorted(subject_ids, key=lambda subject_id: (-len(adjacency.get(subject_id, [])), subject_id))
+    subject_codes = {subject["id"]: subject["code"] for subject in subjects}
+    subject_ids = [subject["id"] for subject in subjects]
+    ordered = sorted(
+        subject_ids,
+        key=lambda subject_id: (-len(adjacency.get(subject_id, [])), subject_codes[subject_id]),
+    )
     return adjacency, ordered
 
 
-def get_subject_assignment(subjects):
-    adjacency, ordered = build_conflict_map(subjects)
+def get_subject_assignment(subjects, enrollments=None):
+    adjacency, ordered = build_conflict_map(subjects, enrollments)
     coloring = greedy_graph_coloring(adjacency, ordered)
     return coloring
 
 
-def generate_timetable_data():
-    subjects = fetch_subjects()
+def generate_timetable_data(subjects=None, enrollments=None):
+    subjects = fetch_subjects() if subjects is None else subjects
     if not subjects:
         return []
-    assignment = get_subject_assignment(subjects)
-    slots = get_slot_names()
+    enrollments = fetch_enrollments() if enrollments is None else enrollments
+    assignment = get_subject_assignment(subjects, enrollments)
+    slots = get_slot_names(max(assignment.values(), default=-1) + 1)
     timetable_by_slot = {}
     for subject in subjects:
         subject_slot = assignment.get(subject["id"], 0)
@@ -101,6 +103,7 @@ def generate_timetable_data():
                 "subject_code": subject["code"],
                 "subject_name": subject["name"],
                 "department": subject["department"],
+                "semester": subject["semester"],
                 "slot_index": slot_index,
                 "slot_name": slot["name"],
                 "slot_time": slot["time"],
@@ -121,24 +124,11 @@ def save_generated_timetable():
     conn.close()
 
 
-def get_generated_timetable():
-    conn = get_connection()
-    rows = conn.execute(
-        """
-        SELECT gt.subject_id, gt.slot_index, gt.slot_name,
-               s.code AS subject_code, s.name AS subject_name, s.department, s.semester
-        FROM generated_timetable gt
-        JOIN subjects s ON s.id = gt.subject_id
-        ORDER BY gt.slot_index, s.code
-        """
-    ).fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
-
-
-def build_graph_svg(subjects):
-    adjacency, ordered = build_conflict_map(subjects)
-    assignment = greedy_graph_coloring(adjacency, ordered)
+def build_graph_svg(subjects, analysis=None):
+    if analysis is None:
+        analysis = build_mathematical_analysis(subjects, fetch_students(), fetch_enrollments())
+    adjacency = analysis["adjacency"]
+    assignment = analysis["colors"]
     center_x, center_y = 360, 260
     radius = 180
     nodes = []
@@ -150,26 +140,78 @@ def build_graph_svg(subjects):
             "id": subject["id"],
             "label": subject["code"],
             "name": subject["name"],
-            "color": assignment[subject["id"]],
+            "color": assignment.get(subject["id"], 0),
+            "student_count": subject.get("student_count", 0),
+            "conflict_count": len(adjacency.get(subject["id"], [])),
+            "conflicts": analysis["conflicts_by_subject"].get(subject["id"], []),
             "x": round(x, 2),
             "y": round(y, 2),
         })
 
     node_map = {node["id"]: node for node in nodes}
     edges = []
-    for subject in subjects:
-        for neighbor in sorted(adjacency.get(subject["id"], [])):
-            if subject["id"] < neighbor:
-                edges.append({
-                    "source": subject["id"],
-                    "target": neighbor,
-                    "source_x": node_map[subject["id"]]["x"],
-                    "source_y": node_map[subject["id"]]["y"],
-                    "target_x": node_map[neighbor]["x"],
-                    "target_y": node_map[neighbor]["y"],
-                })
+    for edge in analysis["edges"]:
+        edges.append({
+            **edge,
+            "source_x": node_map[edge["source"]]["x"],
+            "source_y": node_map[edge["source"]]["y"],
+            "target_x": node_map[edge["target"]]["x"],
+            "target_y": node_map[edge["target"]]["y"],
+        })
 
-    return {"nodes": nodes, "edges": edges, "assignments": assignment}
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "assignments": assignment,
+        "vertex_count": len(nodes),
+        "edge_count": len(edges),
+        "color_count": analysis["color_count"],
+        "chromatic_number": analysis["chromatic_number"],
+    }
+
+
+def build_set_demonstration(subjects, analysis, subject_a_id=None, subject_b_id=None):
+    if not subjects:
+        return {
+            "subject_a": None,
+            "subject_b": None,
+            "set_a": [],
+            "set_b": [],
+            "union": [],
+            "intersection": [],
+            "difference_ab": [],
+            "difference_ba": [],
+        }
+
+    subject_ids = {subject["id"] for subject in subjects}
+    if subject_a_id not in subject_ids:
+        subject_a_id = subjects[0]["id"]
+    remaining_ids = [subject["id"] for subject in subjects if subject["id"] != subject_a_id]
+    if subject_b_id not in subject_ids or subject_b_id == subject_a_id:
+        subject_b_id = remaining_ids[0] if remaining_ids else subject_a_id
+
+    set_a = analysis["students_by_subject"].get(subject_a_id, set())
+    set_b = analysis["students_by_subject"].get(subject_b_id, set())
+    return {
+        "subject_a": next(subject for subject in subjects if subject["id"] == subject_a_id),
+        "subject_b": next(subject for subject in subjects if subject["id"] == subject_b_id),
+        "set_a": sorted(set_a),
+        "set_b": sorted(set_b),
+        "union": sorted(set_a | set_b),
+        "intersection": sorted(set_a & set_b),
+        "difference_ab": sorted(set_a - set_b),
+        "difference_ba": sorted(set_b - set_a),
+    }
+
+
+def validate_current_timetable(analysis, timetable, subjects):
+    assignments = {item["subject_id"]: item["slot_index"] for item in timetable}
+    violations = validate_timetable(analysis["adjacency"], assignments)
+    subject_by_id = {subject["id"]: subject for subject in subjects}
+    return [
+        {"subject_a": subject_by_id[left_id], "subject_b": subject_by_id[right_id]}
+        for left_id, right_id in violations
+    ]
 
 
 @app.route("/")
@@ -178,8 +220,8 @@ def dashboard():
     students = fetch_students()
     enrollments = fetch_enrollments()
     settings = get_settings()
-    conflict_pairs = get_conflict_pairs(subjects, [{"student_id": item["student_id"], "subject_id": item["subject_id"]} for item in enrollments])
-    timetable = get_generated_timetable()
+    analysis = build_mathematical_analysis(subjects, students, enrollments)
+    timetable = generate_timetable_data(subjects, enrollments)
     used_slots = len({item["slot_index"] for item in timetable}) if timetable else 0
     return render_template(
         "index.html",
@@ -187,7 +229,7 @@ def dashboard():
         students=students,
         enrollments=enrollments,
         settings=settings,
-        conflict_count=len(conflict_pairs),
+        conflict_count=len(analysis["conflict_pairs"]),
         timetable=timetable,
         used_slots=used_slots,
     )
@@ -283,11 +325,20 @@ def enrollments_page():
             flash("Enrollment added successfully.", "success")
         return redirect(url_for("enrollments_page"))
 
+    analysis = build_mathematical_analysis(subjects, students, enrollments)
+    set_data = build_set_demonstration(
+        subjects,
+        analysis,
+        request.args.get("subject_a", type=int),
+        request.args.get("subject_b", type=int),
+    )
     return render_template(
         "enrollments.html",
         subjects=subjects,
         students=students,
         enrollments=enrollments,
+        analysis=analysis,
+        set_data=set_data,
     )
 
 
@@ -314,21 +365,24 @@ def generate_timetable_route():
 
 @app.route("/timetable")
 def timetable_page():
-    timetable = get_generated_timetable()
-    if not timetable:
-        subjects = fetch_subjects()
-        if not subjects:
-            return render_template("timetable.html", timetable=[], slot_names=[])
-        save_generated_timetable()
-        timetable = get_generated_timetable()
-
-    slot_names = get_slot_names()
-    return render_template("timetable.html", timetable=timetable, slot_names=slot_names)
+    subjects = fetch_subjects()
+    students = fetch_students()
+    enrollments = fetch_enrollments()
+    analysis = build_mathematical_analysis(subjects, students, enrollments)
+    timetable = generate_timetable_data(subjects, enrollments)
+    return render_template(
+        "timetable.html",
+        timetable=timetable,
+        slot_names=get_slot_names(analysis["color_count"]),
+        assignments=analysis["colors"],
+        color_count=analysis["color_count"],
+        validation_violations=validate_current_timetable(analysis, timetable, subjects),
+    )
 
 
 @app.route("/timetable/download")
 def timetable_download():
-    timetable = get_generated_timetable()
+    timetable = generate_timetable_data()
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Subject Code", "Subject Name", "Department", "Semester", "Slot", "Time"])
@@ -339,7 +393,7 @@ def timetable_download():
             item["department"],
             item["semester"],
             item["slot_name"],
-            item["slot_index"],
+            item["slot_time"],
         ])
     output.seek(0)
     return send_file(
@@ -353,14 +407,19 @@ def timetable_download():
 @app.route("/graph")
 def graph_page():
     subjects = fetch_subjects()
-    graph_data = build_graph_svg(subjects)
+    students = fetch_students()
     enrollments = fetch_enrollments()
-    conflict_pairs = get_conflict_pairs(subjects, [
-        {"student_id": row["student_id"], "subject_id": row["subject_id"]}
-        for row in enrollments
-    ])
+    analysis = build_mathematical_analysis(subjects, students, enrollments)
+    graph_data = build_graph_svg(subjects, analysis)
     assignments = graph_data["assignments"]
-    return render_template("graph.html", graph_data=graph_data, subjects=subjects, conflict_pairs=conflict_pairs, assignments=assignments)
+    return render_template(
+        "graph.html",
+        graph_data=graph_data,
+        subjects=subjects,
+        conflict_pairs=analysis["conflict_pairs"],
+        assignments=assignments,
+        matrix=analysis["matrix"],
+    )
 
 
 @app.route("/reports")
@@ -368,25 +427,48 @@ def reports_page():
     subjects = fetch_subjects()
     students = fetch_students()
     enrollments = fetch_enrollments()
-    conflict_pairs = get_conflict_pairs(subjects, [{"student_id": item["student_id"], "subject_id": item["subject_id"]} for item in enrollments])
-    timetable = get_generated_timetable()
-    subject_violations = []
-    for subject in subjects:
-        total_students = subject.get("student_count", 0)
-        if total_students:
-            subject_violations.append({
-                "name": subject["name"],
-                "students": total_students,
-            })
-
+    analysis = build_mathematical_analysis(subjects, students, enrollments)
+    timetable = generate_timetable_data(subjects, enrollments)
+    violations = validate_current_timetable(analysis, timetable, subjects)
+    set_data = build_set_demonstration(
+        subjects,
+        analysis,
+        request.args.get("subject_a", type=int),
+        request.args.get("subject_b", type=int),
+    )
     return render_template(
         "reports.html",
         subjects=subjects,
-        students=students,
-        enrollments=enrollments,
-        conflict_pairs=conflict_pairs,
         timetable=timetable,
-        subject_violations=subject_violations,
+        analysis=analysis,
+        set_data=set_data,
+        validation_violations=violations,
+        slot_count=analysis["color_count"],
+        arrangements=analysis["color_count"] ** len(subjects),
+    )
+
+
+@app.route("/concepts")
+def concepts_page():
+    subjects = fetch_subjects()
+    students = fetch_students()
+    enrollments = fetch_enrollments()
+    analysis = build_mathematical_analysis(subjects, students, enrollments)
+    timetable = generate_timetable_data(subjects, enrollments)
+    set_data = build_set_demonstration(
+        subjects,
+        analysis,
+        request.args.get("subject_a", type=int),
+        request.args.get("subject_b", type=int),
+    )
+    return render_template(
+        "concepts.html",
+        subjects=subjects,
+        students=students,
+        analysis=analysis,
+        timetable=timetable,
+        set_data=set_data,
+        validation_violations=validate_current_timetable(analysis, timetable, subjects),
     )
 
 
